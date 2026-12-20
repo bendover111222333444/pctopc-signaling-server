@@ -23,22 +23,18 @@ type Session = { userId: number; username: string; expiresAt: number };
 
 type Res = { ok: boolean, returnData: any };
 
-type RTCObject = { roomId: string; rtcType: string, rtcObj : any; username: string; userId: number; };
-type ChatMsg = { roomId: string; message: string; username: string; userId: number, timestamp: number };
-type JoinLeaveMsg = { roomId: string, username: string, userId : number , joining: boolean};
-type ErrorPayload = { forType: string; reason: string };
-type AuthPayload = { forType: string; token: string };
+type IncomingMsg = { type: string; route: string; [key: string]: unknown; };
 
-type WsMsg<TType extends string, TPayload> = { type: TType; object: TPayload | TPayload[] }; // i really had to ask claude for this one i was stuck
+type BaseMsg = { route: string; type: string };
 
-type IncomingMsg = { type: string; [key: string]: unknown };
+type ChatMsg = { roomId: string; message: string; username: string; userId: number; timestamp: number };
 
-type JoinLeaveWsMsg = WsMsg<'JoinLeaveMsg', JoinLeaveMsg>;
-type RTCObjectWs = WsMsg<'RTCObject', RTCObject>;
-type ChatWsMsg = WsMsg<'ChatMsg', ChatMsg>;
-type ChatWsMsgs = WsMsg<'ChatMsgs', ChatMsg[]>;
-type ErrorWsMsg = WsMsg<'Error', ErrorPayload>;
-type AuthWsMsg = WsMsg<'Auth', AuthPayload>;
+type AuthWsMsg = BaseMsg & { route: 'global'; type: 'AuthMsg'; forType: string; token: string };
+type ChatWsMsg = BaseMsg & ChatMsg & { route: 'chat'; type: 'ChatMsg'; roomId: string; message: string; username: string; userId: number; timestamp: number };
+type ChatWsMsgs = BaseMsg & { route: 'chat'; type: 'ChatMsgs'; messages: ChatMsg[] };
+type JoinLeaveWsMsg = BaseMsg & { route: string; type: 'JoinLeaveMsg'; roomId: string; username: string; userId: number; joining: boolean };
+type RTCObjectWsMsg = BaseMsg & { route: 'rtc'; type: 'RTCObject'; roomId: string; rtcType: string; rtcObj: any; username: string; userId: number };
+type ErrorWsMsg = BaseMsg & { route: string; type: 'ErrorMsg'; forType: string; reason: string };
 
 type WsConnectionState = { sessionId: string | null; joinedChatRooms: Set<string>; joinedRtcRooms: Set<string>; };
 
@@ -60,11 +56,10 @@ class Application {
 
         this.websocketService
             .AddHttpHandler('/turn-creds', WebsocketService.TurnCredsHandler)
-            .AddWsHandler('/chat', (websocket, httpRequest) => this.HandleChatConnection(websocket))
-            .AddWsHandler('/rtc', (websocket, httpRequest) => this.HandleRtcConnection(websocket))
+            .AddWsHandler('/ws', (websocket, httpRequest) => this.HandleConnection(websocket))
             .StartListen(Number(process.env.PORT) || 3000);
 
-        console.log("listening on port 3000")
+        console.log("listening on port 3000");
 
     }
 
@@ -76,35 +71,97 @@ class Application {
 
     // chat route
 
-    private HandleChatConnection(websocket: WebSocket): void {
+    private HandleConnection(websocket: WebSocket): void {
 
+        // Single connection state tracking both chat and rtc rooms for this one socket
         this.connectionState.set(websocket, { sessionId: null, joinedChatRooms: new Set(), joinedRtcRooms: new Set() });
 
         websocket.addEventListener('message', async (messageEvent: any) => {
 
-            await this.DispatchChat(websocket, messageEvent.data.toString());
+            const rawString = messageEvent.data.toString();
+            if (rawString.length > Config.WS_MAX_MESSAGE_LENGTH) return;
+
+            const rateCheck = WebsocketService.RateLimitCheck(websocket);
+            if (Utils.IsErr(rateCheck)) return;
+
+            const parsed = IncomingValidator.ParseIncoming(rawString);
+            if (Utils.IsErr(parsed)) { 
+                await Messages.ErrorMsg('parse', parsed.returnData, websocket, false); 
+                return; 
+            }
+
+            const incomingMsg = parsed.returnData as IncomingMsg;
+
+            switch (incomingMsg.route) {
+
+                case 'chat':
+
+                    await this.DispatchChat(websocket, incomingMsg);
+                    break;
+
+                case 'rtc':
+
+                    await this.DispatchRtc(websocket, incomingMsg);
+                    break;
+
+                case 'global':
+
+                    await this.DispatchGlobal(websocket, rawString);
+                    break;
+
+                default:
+
+                    await Messages.ErrorMsg('dispatch', `unknown route "${incomingMsg.route}"`, websocket, false);
+                    break;
+                    
+            }
 
         });
 
         websocket.addEventListener('close', async () => {
 
-            await this.CleanupChatConnection(websocket);
+            await this.CleanupConnection(websocket);
 
         });
 
     }
 
-    private async DispatchChat(websocket: WebSocket, rawString: string): Promise<void> {
+    private async CleanupConnection(websocket: WebSocket): Promise<void> {
 
-        if (rawString.length > Config.WS_MAX_MESSAGE_LENGTH) return;
+        const connState = this.connectionState.get(websocket);
+        if (!connState || !connState.sessionId) return;
 
-        const rateCheck = WebsocketService.RateLimitCheck(websocket);
-        if (Utils.IsErr(rateCheck)) return;
+        const session = await SessionStore.Validate(connState.sessionId);
+        if (Utils.IsErr(session)) return;
 
-        const parsed = IncomingValidator.ParseIncoming(rawString);
-        if (Utils.IsErr(parsed)) { await Messages.ErrorMsg('parse', parsed.returnData, websocket, false); return; }
+        for (const roomId of connState.joinedChatRooms) {
 
-        const incomingMsg = parsed.returnData as IncomingMsg;
+            const roomResult = await ChatRoom.Init(roomId);
+
+            if (!Utils.IsErr(roomResult)) {
+
+                await (roomResult.returnData as ChatRoom).LeaveChat(connState.sessionId, session.returnData);
+            
+            }
+
+        }
+
+        for (const roomId of connState.joinedRtcRooms) {
+
+            const roomResult = await SignalingRoom.Init(roomId);
+
+            if (!Utils.IsErr(roomResult)) {
+
+                await (roomResult.returnData as SignalingRoom).LeaveRTC(connState.sessionId, session.returnData);
+            
+            }
+
+        }
+
+    }
+
+    private async DispatchGlobal(websocket : WebSocket, incomingMsg: IncomingMsg) : Promise<void> {
+
         const connState = this.connectionState.get(websocket);
         if (!connState) return;
 
@@ -155,6 +212,22 @@ class Application {
                 return;
 
             }
+
+            default:
+
+                await Messages.ErrorMsg('dispatch', `unknown type "${incomingMsg.type}"`, websocket, false);
+                return;
+            
+        }
+
+    }
+
+    private async DispatchChat(websocket: WebSocket, incomingMsg: IncomingMsg): Promise<void> {
+
+        const connState = this.connectionState.get(websocket);
+        if (!connState) return;
+
+        switch (incomingMsg.type) {
 
             case 'joinChat': {
 
@@ -237,37 +310,8 @@ class Application {
 
     }
 
-    // rtc route
+    private async DispatchRtc(websocket: WebSocket, incomingMsg: IncomingMsg): Promise<void> {
 
-    private HandleRtcConnection(websocket: WebSocket): void {
-
-        this.connectionState.set(websocket, { sessionId: null, joinedChatRooms: new Set(), joinedRtcRooms: new Set() });
-
-        websocket.addEventListener('message', async (messageEvent: any) => {
-
-            await this.DispatchRtc(websocket, messageEvent.data.toString());
-
-        });
-
-        websocket.addEventListener('close', async () => {
-
-            await this.CleanupRtcConnection(websocket);
-
-        });
-
-    }
-
-    private async DispatchRtc(websocket: WebSocket, rawString: string): Promise<void> {
-
-        if (rawString.length > Config.WS_MAX_MESSAGE_LENGTH) return;
-
-        const rateCheck = WebsocketService.RateLimitCheck(websocket);
-        if (Utils.IsErr(rateCheck)) return;
-
-        const parsed = IncomingValidator.ParseIncoming(rawString);
-        if (Utils.IsErr(parsed)) { await Messages.ErrorMsg('parse', parsed.returnData, websocket, false); return; }
-
-        const incomingMsg = parsed.returnData as IncomingMsg;
         const connState = this.connectionState.get(websocket);
         if (!connState) return;
 
@@ -357,50 +401,6 @@ class Application {
 
     }
 
-    // shared cleanup
-
-    private async CleanupChatConnection(websocket: WebSocket): Promise<void> {
-
-        const connState = this.connectionState.get(websocket);
-        if (!connState || !connState.sessionId) return;
-
-        const session = await SessionStore.Validate(connState.sessionId);
-        if (Utils.IsErr(session)) return;
-
-        for (const roomId of connState.joinedChatRooms) {
-
-            const roomResult = await ChatRoom.Init(roomId);
-            if (!Utils.IsErr(roomResult)) {
-
-                await (roomResult.returnData as ChatRoom).LeaveChat(connState.sessionId, session.returnData);
-
-            }
-
-        }
-
-    }
-
-    private async CleanupRtcConnection(websocket: WebSocket): Promise<void> {
-
-        const connState = this.connectionState.get(websocket);
-        if (!connState || !connState.sessionId) return;
-
-        const session = await SessionStore.Validate(connState.sessionId);
-        if (Utils.IsErr(session)) return;
-
-        for (const roomId of connState.joinedRtcRooms) {
-
-            const roomResult = await SignalingRoom.Init(roomId);
-            if (!Utils.IsErr(roomResult)) {
-
-                await (roomResult.returnData as SignalingRoom).LeaveRTC(connState.sessionId, session.returnData);
-
-            }
-
-        }
-
-    }
-
 }
 
 class Config {
@@ -455,7 +455,7 @@ class Utils {
 
     public static IsErr(res: Res): boolean {
 
-        return res.ok === true;
+        return res.ok === false;
 
     }
 
@@ -947,14 +947,13 @@ class Messages {
     // async isnt nessasary but is there for consistancy
     public static async JoinLeaveMsg(roomId : string, websockets : WebSocket[], username : string, userId: number, joining : boolean, returnMessage : boolean) : Promise<Res> {
 
-        const joinLeaveMsg : JoinLeaveMsg = { roomId: roomId, username: username, userId: userId , joining: joining};
-        const joinLeaveWsMsg: JoinLeaveWsMsg = { type: 'JoinLeaveMsg', object: joinLeaveMsg};
+        const joinLeaveWsMsg: JoinLeaveWsMsg = { route: 'chat', type: 'JoinLeaveMsg', roomId: roomId, username: username, userId: userId , joining: joining};
 
         await WebsocketService.SendWebsockets(websockets, JSON.stringify(joinLeaveWsMsg));
 
         if (returnMessage === true) {
 
-            return Utils.Ok(joinLeaveMsg)
+            return Utils.Ok(joinLeaveWsMsg)
 
         }
 
@@ -965,14 +964,13 @@ class Messages {
     // same here async is not nessasary
     public static async RTCMsg(roomId: string, websockets : WebSocket[], rtcType : string, rtcObj : any, username: string, userId: number, returnMessage : boolean) : Promise<Res> {
 
-        const rtcMsg : RTCObject = { roomId: roomId, rtcType : rtcType, rtcObj : rtcObj, username : username, userId : userId}
-        const rtcWsMsg: RTCObjectWs = { type: 'RTCObject', object: rtcMsg};
+        const rtcWsMsg: RTCObjectWsMsg = { route: 'rtc', type: 'RTCObject', roomId: roomId, rtcType : rtcType, rtcObj : rtcObj, username : username, userId : userId}
 
         await WebsocketService.SendWebsockets(websockets, JSON.stringify(rtcWsMsg))
 
         if (returnMessage === true) {
 
-            return Utils.Ok(rtcMsg)
+            return Utils.Ok(rtcWsMsg)
 
         }
 
@@ -983,14 +981,13 @@ class Messages {
     // same here async is not nessasary
     public static async AuthMsg(forType: string, token: string, ws: WebSocket, returnMessage : boolean) : Promise<Res> {
 
-        const authPayload : AuthPayload = { forType: forType, token: token };
-        const authWsMsg: AuthWsMsg = { type: 'Auth', object: authPayload };
+        const authWsMsg: AuthWsMsg = { route: 'global', type: 'AuthMsg', forType: forType, token: token };
 
         await WebsocketService.SendWebsockets(ws, JSON.stringify(authWsMsg));
 
         if (returnMessage === true) {
 
-            return Utils.Ok(authPayload)
+            return Utils.Ok(authWsMsg)
 
         }
 
@@ -1000,13 +997,13 @@ class Messages {
 
     public static async GiveMessagesMsg(roomId: string, messages : ChatMsg[], websocket : WebSocket, returnMessage : boolean) : Promise<Res> {
 
-        const chatsMessage: ChatWsMsgs = {type: 'ChatMsgs', object: messages};
+        const chatsMessage: ChatWsMsgs = { route: 'chat', type: 'ChatMsgs', messages: messages };
 
         await WebsocketService.SendWebsockets(websocket, JSON.stringify(chatsMessage))
 
         if (returnMessage === true) {
 
-            return Utils.Ok(messages)
+            return Utils.Ok(chatsMessage)
 
         }
 
@@ -1017,13 +1014,11 @@ class Messages {
     public static async MessageMsg(roomID: string, websockets : WebSocket[], message : string, username : string, userId : number, returnMessage : boolean) : Promise<Res> {
 
         const timestamp = Math.floor(Date.now() / 1000); // in seconds
-        const messageObj : ChatMsg = {roomId: roomID, message: message, username: username, userId: userId, timestamp: timestamp};
+        const messageObj : ChatWsMsg = { route: 'chat', type: 'ChatMsg', roomId: roomID, message: message, username: username, userId: userId, timestamp: timestamp };
         const saveMess = await SQLServer.SaveMessage(messageObj);
         if (Utils.IsErr(saveMess)) return saveMess;
 
-        const sendMessage: ChatWsMsg = {type: 'ChatMsg', object: messageObj};
-
-        await WebsocketService.SendWebsockets(websockets, JSON.stringify(sendMessage));
+        await WebsocketService.SendWebsockets(websockets, JSON.stringify(messageObj));
 
         if (returnMessage === true) {
 
@@ -1037,14 +1032,13 @@ class Messages {
 
     public static async ErrorMsg(forType: string, reason: string, ws: WebSocket, returnMessage : boolean) : Promise<Res> {
 
-        const errorPayload : ErrorPayload = { forType: forType, reason: reason };
-        const errorWsMsg: ErrorWsMsg = { type: 'Error', object: errorPayload };
+        const errorWsMsg: ErrorWsMsg = { route: 'global', type: 'ErrorMsg', forType: forType, reason: reason };
 
         await WebsocketService.SendWebsockets(ws, JSON.stringify(errorWsMsg));
 
         if (returnMessage === true) {
 
-            return Utils.Ok(errorPayload)
+            return Utils.Ok(errorWsMsg)
 
         }
 
@@ -1293,7 +1287,7 @@ class SQLServer {
 
     }
 
-    public static async SaveMessage(msg: ChatMsg) : Promise<Res> {
+    public static async SaveMessage(msg: ChatWsMsg) : Promise<Res> {
 
         const sanitizedRoom = this.SanitizeString(msg.roomId);
         const sanitizedUser = this.SanitizeString(msg.username);
