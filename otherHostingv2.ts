@@ -9,11 +9,8 @@ import bcrypt from 'bcrypt';
 
 // TODO LIST:
 
-// add session timeouts
+// actually test it
 // send chunks of messages not whole list.
-// add confirmation messages
-// add deleting messages
-// add application class
 
 type DOMPurifyInstance = ReturnType<typeof DOMPurify>;
 
@@ -21,20 +18,81 @@ type HttpHandler = (req: http.IncomingMessage, res: http.ServerResponse) => void
 type WsHandler = (ws: WebSocket, req: http.IncomingMessage) => void;
 type Session = { userId: number; username: string; expiresAt: number };
 
-type IncomingMsg = { route: string; type: string; object?: Record<string, unknown>; [key: string]: unknown };
+type RoomUser = { username: string; userId: number };
+type RoomMember = { username: string; userId: number; ws: WebSocket };
+
+type StoredChatMsg = { id: number; roomId: string; message: string; username: string; userId: number; timestamp: number };
+type ChatHistoryItem = { id: number; message: string; username: string; userId: number; timestamp: number };
+
+type IncomingMsg = {
+    route: string;
+    type: string;
+    roomId?: string;
+    object?: Record<string, unknown>;
+    [key: string]: unknown;
+};
 
 type BaseOutMsg = { route: string; type: string };
 
-type ChatMsg = { roomId: string; message: string; username: string; userId: number; timestamp: number };
+type AuthResponseWsMsg = BaseOutMsg & {
+    route: 'global';
+    type: 'authResponse';
+    object: { token: string; userId: number; username: string };
+};
 
-type AuthResponseWsMsg = BaseOutMsg & { route: 'global'; type: 'authResponse'; object: { token: string } };
-type MessageChatWsMsg = BaseOutMsg & { route: 'chat'; type: 'messageChat'; object: ChatMsg };
-type MessagesChatWsMsg = BaseOutMsg & { route: 'chat'; type: 'messagesChat'; object: ChatMsg[] };
-type JoinLeaveWsMsg = BaseOutMsg & { route: 'chat' | 'rtc'; type: 'join' | 'leave'; object: { roomId: string; username: string; userId: number; joining: boolean } };
-type MessageRTCWsMsg = BaseOutMsg & { route: 'rtc'; type: 'messageRTC'; object: { roomId: string; rtcType: string; rtcObj: Record<string, unknown>; username: string; userId: number } };
-type ErrorWsMsg = BaseOutMsg & { route: 'global'; type: 'error'; object: { type: string; reason: string } };
+type MessageChatWsMsg = BaseOutMsg & {
+    route: 'chat';
+    type: 'messageChat';
+    roomId: string;
+    object: ChatHistoryItem;
+};
 
-type WsConnectionState = { sessionId: string | null; joinedChatRooms: Set<string>; joinedRtcRooms: Set<string> };
+type MessagesChatWsMsg = BaseOutMsg & {
+    route: 'chat';
+    type: 'messagesChat';
+    roomId: string;
+    object: ChatHistoryItem[];
+};
+
+type DeleteMessageChatWsMsg = BaseOutMsg & {
+    route: 'chat';
+    type: 'deleteMessageChat';
+    roomId: string;
+    object: { id: number; userId: number };
+};
+
+type JoinLeaveUserWsMsg = BaseOutMsg & {
+    route: 'chat' | 'rtc';
+    type: 'joinUser' | 'leaveUser';
+    roomId: string;
+    object: RoomUser;
+};
+
+type RoomUsersWsMsg = BaseOutMsg & {
+    route: 'chat' | 'rtc';
+    type: 'roomUsers';
+    roomId: string;
+    object: RoomUser[];
+};
+
+type MessageRTCWsMsg = BaseOutMsg & {
+    route: 'rtc';
+    type: 'messageRTC';
+    roomId: string;
+    object: { rtcType: string; rtcObj: any; username: string; userId: number };
+};
+
+type ErrorWsMsg = BaseOutMsg & {
+    route: 'global';
+    type: 'error';
+    object: { type: string; reason: string };
+};
+
+type WsConnectionState = {
+    sessionId: string | null;
+    joinedChatRooms: Set<string>;
+    joinedRtcRooms: Set<string>;
+};
 
 class Application {
 
@@ -52,14 +110,12 @@ class Application {
 
         await SQLServer.WaitUntilReady();
 
-        const port = Number(process.env.PORT) || 3000;
-
         this.websocketService
             .AddHttpHandler('/turn-creds', WebsocketService.TurnCredsHandler)
             .AddWsHandler('/ws', (websocket, httpRequest) => this.HandleConnection(websocket))
-            .StartListen(port);
+            .StartListen(Number(process.env.PORT) || 3000);
 
-        console.log(`listening on port ${port}`);
+        console.log("listening on port 3000");
 
     }
 
@@ -75,16 +131,10 @@ class Application {
 
         websocket.addEventListener('message', async (messageEvent: any) => {
 
-            const rawString = String(messageEvent.data ?? '');
-            if (Buffer.byteLength(rawString, 'utf8') > Config.WS_MAX_MESSAGE_LENGTH) {
-                await Messages.ErrorMsg('parse', 'message too large', websocket, false);
-                return;
-            }
+            const rawString = messageEvent.data.toString();
+            if (rawString.length > Config.WS_MAX_MESSAGE_LENGTH) return;
 
-            if (!WebsocketService.RateLimitCheck(websocket)) {
-                await Messages.ErrorMsg('rateLimit', 'rate limit exceeded', websocket, false);
-                return;
-            }
+            if (!WebsocketService.RateLimitCheck(websocket)) return;
 
             const parsed = IncomingValidator.ParseIncoming(rawString);
             if (!parsed) {
@@ -187,8 +237,11 @@ class Application {
 
                 if (!token) { await Messages.ErrorMsg('login', 'bad username or password', websocket, false); return; }
 
+                const session = SessionStore.Validate(token);
+                if (!session) { await Messages.ErrorMsg('login', 'invalid session', websocket, false); return; }
+
                 connState.sessionId = token;
-                await Messages.AuthMsg(token, websocket, false);
+                await Messages.AuthMsg(token, session.userId, session.username, websocket, false);
 
                 return;
 
@@ -208,8 +261,11 @@ class Application {
 
                 if (!token) { await Messages.ErrorMsg('register', 'registration failed', websocket, false); return; }
 
+                const session = SessionStore.Validate(token);
+                if (!session) { await Messages.ErrorMsg('register', 'invalid session', websocket, false); return; }
+
                 connState.sessionId = token;
-                await Messages.AuthMsg(token, websocket, false);
+                await Messages.AuthMsg(token, session.userId, session.username, websocket, false);
 
                 return;
 
@@ -233,10 +289,10 @@ class Application {
 
             case 'joinChat': {
 
-                const validated = IncomingValidator.ValidateJoinChat(incomingMsg.object);
+                const validated = IncomingValidator.ValidateJoinChat(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('joinChat', 'bad join payload', websocket, false); return; }
 
-                const { sessionId, roomId } = validated;
+                const { roomId, sessionId } = validated;
                 if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('joinChat', 'bad roomId', websocket, false); return; }
 
                 const session = SessionStore.Validate(sessionId);
@@ -257,11 +313,10 @@ class Application {
 
             case 'leaveChat': {
 
-                const validated = IncomingValidator.ValidateLeaveChat(incomingMsg.object);
+                const validated = IncomingValidator.ValidateLeaveChat(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('leaveChat', 'bad leave payload', websocket, false); return; }
 
-                const { sessionId, roomId } = validated;
-                if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('leaveChat', 'bad roomId', websocket, false); return; }
+                const { roomId, sessionId } = validated;
 
                 const session = SessionStore.Validate(sessionId);
                 if (!session) { await Messages.ErrorMsg('leaveChat', 'invalid session', websocket, false); return; }
@@ -281,10 +336,10 @@ class Application {
 
             case 'messageChat': {
 
-                const validated = IncomingValidator.ValidateMessageChat(incomingMsg.object);
+                const validated = IncomingValidator.ValidateMessageChat(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('messageChat', 'bad message payload', websocket, false); return; }
 
-                const { sessionId, roomId, message } = validated;
+                const { roomId, sessionId, message } = validated;
                 if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('messageChat', 'bad roomId', websocket, false); return; }
                 if (IncomingValidator.ValidateMessageSize(message) === false) { await Messages.ErrorMsg('messageChat', 'message bad size', websocket, false); return; }
 
@@ -297,6 +352,28 @@ class Application {
                 const sent = await chatRoom.MessageChat(sessionId, session, message);
 
                 if (!sent) { await Messages.ErrorMsg('messageChat', 'failed to send message', websocket, false); return; }
+
+                return;
+
+            }
+
+            case 'deleteMessageChat': {
+
+                const validated = IncomingValidator.ValidateDeleteMessageChat(incomingMsg.roomId, incomingMsg.object);
+                if (!validated) { await Messages.ErrorMsg('deleteMessageChat', 'bad delete message payload', websocket, false); return; }
+
+                const { roomId, sessionId, id } = validated;
+                if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('deleteMessageChat', 'bad roomId', websocket, false); return; }
+
+                const session = SessionStore.Validate(sessionId);
+                if (!session) { await Messages.ErrorMsg('deleteMessageChat', 'invalid session', websocket, false); return; }
+
+                const chatRoom = await ChatRoom.Init(roomId);
+                if (!chatRoom) { await Messages.ErrorMsg('deleteMessageChat', 'failed to init room', websocket, false); return; }
+
+                const deleted = await chatRoom.DeleteMessageChat(sessionId, session, id);
+
+                if (!deleted) { await Messages.ErrorMsg('deleteMessageChat', 'failed to delete message', websocket, false); return; }
 
                 return;
 
@@ -320,10 +397,10 @@ class Application {
 
             case 'joinRTC': {
 
-                const validated = IncomingValidator.ValidateJoinRTC(incomingMsg.object);
+                const validated = IncomingValidator.ValidateJoinRTC(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('joinRTC', 'bad rtc join payload', websocket, false); return; }
 
-                const { sessionId, roomId, wantsHost } = validated;
+                const { roomId, sessionId, wantsHost } = validated;
                 if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('joinRTC', 'bad roomId', websocket, false); return; }
 
                 const session = SessionStore.Validate(sessionId);
@@ -344,11 +421,10 @@ class Application {
 
             case 'leaveRTC': {
 
-                const validated = IncomingValidator.ValidateLeaveRTC(incomingMsg.object);
+                const validated = IncomingValidator.ValidateLeaveRTC(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('leaveRTC', 'bad rtc leave payload', websocket, false); return; }
 
-                const { sessionId, roomId } = validated;
-                if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('leaveRTC', 'bad roomId', websocket, false); return; }
+                const { roomId, sessionId } = validated;
 
                 const session = SessionStore.Validate(sessionId);
                 if (!session) { await Messages.ErrorMsg('leaveRTC', 'invalid session', websocket, false); return; }
@@ -368,10 +444,10 @@ class Application {
 
             case 'messageRTC': {
 
-                const validated = IncomingValidator.ValidateMessageRTC(incomingMsg.object);
+                const validated = IncomingValidator.ValidateMessageRTC(incomingMsg.roomId, incomingMsg.object);
                 if (!validated) { await Messages.ErrorMsg('messageRTC', 'bad rtc message payload', websocket, false); return; }
 
-                const { sessionId, roomId, rtcType, rtcObj } = validated;
+                const { roomId, sessionId, rtcType, rtcObj } = validated;
                 if (!IncomingValidator.ValidateRoomId(roomId)) { await Messages.ErrorMsg('messageRTC', 'bad roomId', websocket, false); return; }
 
                 const session = SessionStore.Validate(sessionId);
@@ -454,13 +530,13 @@ class Utils {
         const sizeLimit = Config.RTC_SIZE_CONSTRAINTS[rtcType];
         if (sizeLimit === undefined) { console.error(`RTC ERR: unknown rtcType "${rtcType}"`); return false; }
 
-        if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) { console.error(`RTC ERR: ${rtcType} payload not a plain object`); return false; }
-
         const serialized = JSON.stringify(obj);
         const byteLength = Buffer.byteLength(serialized, 'utf8');
 
         if (byteLength < Config.RTC_SIZE_MIN) { console.error(`RTC ERR: ${rtcType} payload too small`); return false; }
         if (byteLength > sizeLimit) { console.error(`RTC ERR: ${rtcType} payload exceeds max ${sizeLimit} bytes`); return false; }
+
+        if (typeof obj !== 'object' || obj === null) { console.error(`RTC ERR: ${rtcType} payload not an object`); return false; }
 
         const candidate = obj as Record<string, unknown>;
 
@@ -512,23 +588,16 @@ class Utils {
 
 class IncomingValidator {
 
-    private static GetObjectPayload(msg: Record<string, unknown> | undefined): Record<string, unknown> | null {
+    private static GetObjectPayload(rawObj: Record<string, unknown> | undefined): Record<string, unknown> | null {
 
-        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
-
-            console.error("VALIDATE ERR: missing message");
-            return null;
-
-        }
-
-        if (typeof msg.object !== 'object' || msg.object === null || Array.isArray(msg.object)) {
+        if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
 
             console.error("VALIDATE ERR: missing or invalid 'object' field");
             return null;
 
         }
 
-        return msg.object as Record<string, unknown>;
+        return rawObj;
 
     }
 
@@ -570,7 +639,7 @@ class IncomingValidator {
 
         }
 
-        if (!(obj.route === 'global' && obj.type === 'ping')) {
+        if (obj.type !== 'ping') {
 
             if (typeof obj.object !== 'object' || obj.object === null || Array.isArray(obj.object)) {
 
@@ -585,56 +654,74 @@ class IncomingValidator {
 
     }
 
-    public static ValidateJoinChat(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string } | null {
+    public static ValidateJoinChat(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: join missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: join missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: join missing roomId"); return null; }
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId };
+        return { roomId, sessionId: payload.sessionId };
 
     }
 
-    public static ValidateMessageChat(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string; message: string } | null {
+    public static ValidateMessageChat(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string; message: string } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: msg missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: msg missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: msg missing roomId"); return null; }
         if (typeof payload.message !== 'string') { console.error("VALIDATE ERR: msg missing message text"); return null; }
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId, message: payload.message };
+        return { roomId, sessionId: payload.sessionId, message: payload.message };
 
     }
 
-    public static ValidateJoinRTC(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string; wantsHost: boolean } | null {
+    public static ValidateDeleteMessageChat(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string; id: number } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: delete msg missing roomId"); return null; }
+
+        const payload = this.GetObjectPayload(rawObj);
+        if (!payload) return null;
+
+        if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: delete msg missing sessionId"); return null; }
+        if (typeof payload.id !== 'number' || !Number.isInteger(payload.id) || payload.id <= 0) { console.error("VALIDATE ERR: delete msg missing or invalid id"); return null; }
+
+        return { roomId, sessionId: payload.sessionId, id: payload.id };
+
+    }
+
+    public static ValidateJoinRTC(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string; wantsHost: boolean } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: rtc join missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: rtc join missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: rtc join missing roomId"); return null; }
         if (typeof payload.wantsHost !== 'boolean') { console.error("VALIDATE ERR: rtc join missing wantsHost"); return null; }
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId, wantsHost: payload.wantsHost };
+        return { roomId, sessionId: payload.sessionId, wantsHost: payload.wantsHost };
 
     }
 
-    public static ValidateMessageRTC(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string; rtcType: string; rtcObj: Record<string, unknown> } | null {
+    public static ValidateMessageRTC(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string; rtcType: string; rtcObj: any } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: rtc msg missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: rtc msg missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: rtc msg missing roomId"); return null; }
         if (typeof payload.rtcType !== 'string') { console.error("VALIDATE ERR: rtc msg missing rtcType"); return null; }
 
         if (!Utils.IsValidRTCObject(payload.rtcObj, payload.rtcType)) return null;
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId, rtcType: payload.rtcType, rtcObj: payload.rtcObj as Record<string, unknown> };
+        return { roomId, sessionId: payload.sessionId, rtcType: payload.rtcType, rtcObj: payload.rtcObj };
 
     }
 
@@ -656,27 +743,29 @@ class IncomingValidator {
 
     }
 
-    public static ValidateLeaveChat(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string } | null {
+    public static ValidateLeaveChat(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: leave missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: leave missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: leave missing roomId"); return null; }
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId };
+        return { roomId, sessionId: payload.sessionId };
 
     }
 
-    public static ValidateLeaveRTC(rawObj: Record<string, unknown> | undefined): { sessionId: string; roomId: string } | null {
+    public static ValidateLeaveRTC(roomId: unknown, rawObj: Record<string, unknown> | undefined): { roomId: string; sessionId: string } | null {
+
+        if (typeof roomId !== 'string') { console.error("VALIDATE ERR: rtc leave missing roomId"); return null; }
 
         const payload = this.GetObjectPayload(rawObj);
         if (!payload) return null;
 
         if (typeof payload.sessionId !== 'string') { console.error("VALIDATE ERR: rtc leave missing sessionId"); return null; }
-        if (typeof payload.roomId !== 'string') { console.error("VALIDATE ERR: rtc leave missing roomId"); return null; }
 
-        return { sessionId: payload.sessionId, roomId: payload.roomId };
+        return { roomId, sessionId: payload.sessionId };
 
     }
 
@@ -811,18 +900,13 @@ class WebsocketService {
 
             });
 
-        }).on('error', () => {
-
-            httpResponse.writeHead(502);
-            httpResponse.end(JSON.stringify({ error: 'failed to fetch turn credentials' }));
-
         });
 
     }
 
     public static async CheckWebsocket(socket: WebSocket): Promise<boolean> {
 
-        if (!socket) { console.error("WS ERROR: check websocket socked undefined"); return false; }
+        if (socket === undefined) { console.error("WS ERROR: check websocket socked undefined"); return false; }
         if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) { console.error("WS ERROR: check websocket socket closing"); return false; }
 
         if (socket.readyState !== WebSocket.OPEN) {
@@ -863,7 +947,7 @@ class WebsocketService {
 
             });
 
-            if (!opened) { console.error("WS ERROR: socket did not open"); return false; }
+            if (!opened) { console.error("WS ERROR: socket not opened but opened"); return false; }
 
         }
 
@@ -982,9 +1066,25 @@ class WebsocketService {
 
 class Messages {
 
-    public static async JoinLeaveMsg(route: 'chat' | 'rtc', type: 'join' | 'leave', roomId: string, websockets: WebSocket[], username: string, userId: number, joining: boolean, returnMessage: boolean): Promise<JoinLeaveWsMsg | null> {
+    public static async JoinLeaveMsg(
+        route: 'chat' | 'rtc',
+        type: 'joinUser' | 'leaveUser',
+        roomId: string,
+        websockets: WebSocket[] | WebSocket,
+        username: string,
+        userId: number,
+        returnMessage: boolean
+    ): Promise<JoinLeaveUserWsMsg | null> {
 
-        const joinLeaveWsMsg: JoinLeaveWsMsg = { route: route, type: type, object: { roomId: roomId, username: username, userId: userId, joining: joining } };
+        const joinLeaveWsMsg: JoinLeaveUserWsMsg = {
+            route,
+            type,
+            roomId,
+            object: {
+                username,
+                userId
+            }
+        };
 
         await WebsocketService.SendWebsockets(websockets, JSON.stringify(joinLeaveWsMsg));
 
@@ -998,9 +1098,54 @@ class Messages {
 
     }
 
-    public static async RTCMsg(roomId: string, websockets: WebSocket[], rtcType: string, rtcObj: Record<string, unknown>, username: string, userId: number, returnMessage: boolean): Promise<MessageRTCWsMsg | null> {
+    public static async RoomUsersMsg(
+        route: 'chat' | 'rtc',
+        roomId: string,
+        websockets: WebSocket[] | WebSocket,
+        users: RoomUser[],
+        returnMessage: boolean
+    ): Promise<RoomUsersWsMsg | null> {
 
-        const rtcWsMsg: MessageRTCWsMsg = { route: 'rtc', type: 'messageRTC', object: { roomId: roomId, rtcType: rtcType, rtcObj: rtcObj, username: username, userId: userId } };
+        const roomUsersWsMsg: RoomUsersWsMsg = {
+            route,
+            type: 'roomUsers',
+            roomId,
+            object: users
+        };
+
+        await WebsocketService.SendWebsockets(websockets, JSON.stringify(roomUsersWsMsg));
+
+        if (returnMessage === true) {
+
+            return roomUsersWsMsg;
+
+        }
+
+        return null;
+
+    }
+
+    public static async RTCMsg(
+        roomId: string,
+        websockets: WebSocket[] | WebSocket,
+        rtcType: string,
+        rtcObj: any,
+        username: string,
+        userId: number,
+        returnMessage: boolean
+    ): Promise<MessageRTCWsMsg | null> {
+
+        const rtcWsMsg: MessageRTCWsMsg = {
+            route: 'rtc',
+            type: 'messageRTC',
+            roomId,
+            object: {
+                rtcType,
+                rtcObj,
+                username,
+                userId
+            }
+        };
 
         await WebsocketService.SendWebsockets(websockets, JSON.stringify(rtcWsMsg));
 
@@ -1014,9 +1159,23 @@ class Messages {
 
     }
 
-    public static async AuthMsg(token: string, ws: WebSocket, returnMessage: boolean): Promise<AuthResponseWsMsg | null> {
+    public static async AuthMsg(
+        token: string,
+        userId: number,
+        username: string,
+        ws: WebSocket,
+        returnMessage: boolean
+    ): Promise<AuthResponseWsMsg | null> {
 
-        const authWsMsg: AuthResponseWsMsg = { route: 'global', type: 'authResponse', object: { token: token } };
+        const authWsMsg: AuthResponseWsMsg = {
+            route: 'global',
+            type: 'authResponse',
+            object: {
+                token,
+                userId,
+                username
+            }
+        };
 
         await WebsocketService.SendWebsockets(ws, JSON.stringify(authWsMsg));
 
@@ -1030,9 +1189,19 @@ class Messages {
 
     }
 
-    public static async GiveMessagesMsg(messages: ChatMsg[], websocket: WebSocket, returnMessage: boolean): Promise<MessagesChatWsMsg | null> {
+    public static async GiveMessagesMsg(
+        roomId: string,
+        messages: ChatHistoryItem[],
+        websocket: WebSocket,
+        returnMessage: boolean
+    ): Promise<MessagesChatWsMsg | null> {
 
-        const chatsMessage: MessagesChatWsMsg = { route: 'chat', type: 'messagesChat', object: messages };
+        const chatsMessage: MessagesChatWsMsg = {
+            route: 'chat',
+            type: 'messagesChat',
+            roomId,
+            object: messages
+        };
 
         await WebsocketService.SendWebsockets(websocket, JSON.stringify(chatsMessage));
 
@@ -1046,10 +1215,29 @@ class Messages {
 
     }
 
-    public static async MessageMsg(roomID: string, websockets: WebSocket[], message: string, username: string, userId: number, timestamp: number, returnMessage: boolean): Promise<MessageChatWsMsg | null> {
+    public static async MessageMsg(
+        roomId: string,
+        websockets: WebSocket[] | WebSocket,
+        id: number,
+        message: string,
+        username: string,
+        userId: number,
+        timestamp: number,
+        returnMessage: boolean
+    ): Promise<MessageChatWsMsg | null> {
 
-        const chatPayload: ChatMsg = { roomId: roomID, message: message, username: username, userId: userId, timestamp: timestamp };
-        const messageWsMsg: MessageChatWsMsg = { route: 'chat', type: 'messageChat', object: chatPayload };
+        const messageWsMsg: MessageChatWsMsg = {
+            route: 'chat',
+            type: 'messageChat',
+            roomId,
+            object: {
+                id,
+                message,
+                username,
+                userId,
+                timestamp
+            }
+        };
 
         await WebsocketService.SendWebsockets(websockets, JSON.stringify(messageWsMsg));
 
@@ -1063,9 +1251,46 @@ class Messages {
 
     }
 
+    public static async DeleteMessageMsg(
+        roomId: string,
+        websockets: WebSocket[] | WebSocket,
+        id: number,
+        userId: number,
+        returnMessage: boolean
+    ): Promise<DeleteMessageChatWsMsg | null> {
+
+        const deleteWsMsg: DeleteMessageChatWsMsg = {
+            route: 'chat',
+            type: 'deleteMessageChat',
+            roomId,
+            object: {
+                id,
+                userId
+            }
+        };
+
+        await WebsocketService.SendWebsockets(websockets, JSON.stringify(deleteWsMsg));
+
+        if (returnMessage === true) {
+
+            return deleteWsMsg;
+
+        }
+
+        return null;
+
+    }
+
     public static async ErrorMsg(forType: string, reason: string, ws: WebSocket, returnMessage: boolean): Promise<ErrorWsMsg | null> {
 
-        const errorWsMsg: ErrorWsMsg = { route: 'global', type: 'error', object: { type: forType, reason: reason } };
+        const errorWsMsg: ErrorWsMsg = {
+            route: 'global',
+            type: 'error',
+            object: {
+                type: forType,
+                reason
+            }
+        };
 
         await WebsocketService.SendWebsockets(ws, JSON.stringify(errorWsMsg));
 
@@ -1119,6 +1344,8 @@ class SessionStore {
 
         }
 
+        session.expiresAt = Date.now() + Config.SESSION_TTL_MS;
+
         return session;
 
     }
@@ -1171,11 +1398,6 @@ class SQLServer {
     }
 
     private static async Query(sql: string, args: Array<any> | undefined): Promise<any | null> {
-
-        if (!this.SQLURL || !this.SQLTOKEN) {
-            console.error("SQL ERROR: missing SQLURL or SQLTOKEN");
-            return null;
-        }
 
         if (args == undefined) args = [];
 
@@ -1239,7 +1461,7 @@ class SQLServer {
 
     public static SanitizeString(input: unknown): string {
 
-        let clean = typeof input === 'string' ? input : String(input ?? '');
+        let clean = typeof input === 'string' ? input : String(input || '');
         clean = mongoSanitize(clean);
         clean = this.DOMPurify.sanitize(clean, { ALLOWED_TAGS: [], ALLOWED_ATTR: [] });
 
@@ -1261,11 +1483,9 @@ class SQLServer {
         if (IncomingValidator.ValidateUsernameSize(sanitizedUser) === false) { console.error("LOGIN: bad username or password"); return null; }
         if (IncomingValidator.ValidatePasswordSize(password) === false) { console.error("LOGIN: bad username or password"); return null; }
 
-        const result = await this.Query('SELECT id, username, password FROM users WHERE username = ?', [sanitizedUser]);
+        const result = await this.Query('SELECT * FROM users WHERE username = ?', [sanitizedUser]);
         if (!result) return null;
-
-        const row = result.rows?.[0];
-        const user = row ? { id: Number(row[0]), username: String(row[1]), password: String(row[2]) } : null;
+        const user = result.rows[0];
 
         const passwordMatches = await bcrypt.compare(password, user ? user.password : this.DUMMY_HASH);
 
@@ -1279,44 +1499,47 @@ class SQLServer {
 
         const sanitizedUser = this.SanitizeString(username);
 
-        if (IncomingValidator.ValidateUsernameSize(sanitizedUser) === false) { console.error("REGISTER: invalid username or password size"); return null; }
-        if (IncomingValidator.ValidatePasswordSize(password) === false) { console.error("REGISTER: invalid username or password size"); return null; }
+        if (IncomingValidator.ValidateUsernameSize(sanitizedUser) === false) { console.error("LOGIN: bad username or password"); return null; }
+        if (IncomingValidator.ValidatePasswordSize(password) === false) { console.error("LOGIN: bad username or password"); return null; }
 
-        const existingResult = await this.Query('SELECT id FROM users WHERE username = ?', [sanitizedUser]);
-        if (!existingResult) return null;
-        if (existingResult.rows?.[0]) { console.error("REGISTER: username taken"); return null; }
+        const result = await (this.Query('SELECT * FROM users WHERE username = ?', [sanitizedUser]));
+        if (!result) return null;
+        const exists = result.rows[0];
+
+        if (exists) { console.error("REGISTER: username taken"); return null; }
 
         const hash = await bcrypt.hash(password, this.HASH_COUNT);
 
-        const insertResult = await this.Query('INSERT INTO users (username, password) VALUES (?, ?)', [sanitizedUser, hash]);
-        if (!insertResult) { console.error("REGISTER: insert failed"); return null; }
+        const insertResult = await (this.Query('INSERT INTO users (username, password) VALUES (?, ?)', [sanitizedUser, hash]));
+        if (!insertResult) { console.error("REGISTER: username taken"); return null; }
 
-        const createdResult = await this.Query('SELECT id, username FROM users WHERE username = ?', [sanitizedUser]);
-        if (!createdResult) return null;
+        const secResult = await (this.Query('SELECT * FROM users WHERE username = ?', [sanitizedUser]));
+        if (!secResult) return null;
+        const user = secResult.rows[0];
 
-        const createdRow = createdResult.rows?.[0];
-        if (!createdRow) { console.error("REGISTER: registration failed, try again"); return null; }
+        if (!user) { console.error("REGISTER: registration failed, try again"); return null; }
 
-        return SessionStore.Create(Number(createdRow[0]), String(createdRow[1]));
+        return SessionStore.Create(user.id, user.username);
 
     }
 
-    public static async GetChats(roomId: string): Promise<ChatMsg[] | null> {
+    public static async GetChats(roomId: string): Promise<StoredChatMsg[] | null> {
 
         const sanitizedRoomId = this.SanitizeString(roomId);
 
-        const result = await this.Query('SELECT userId, username, message, roomId, timestamp FROM messages WHERE roomId = ? ORDER BY timestamp ASC', [sanitizedRoomId]);
+        const result = await this.Query('SELECT id, userId, username, message, roomId, timestamp FROM messages WHERE roomId = ? ORDER BY id ASC', [sanitizedRoomId]);
         if (!result) return null;
 
         const rows: Array<any> = result.rows || [];
 
-        const chatMsgs: ChatMsg[] = rows.map((row: Array<any>): ChatMsg => ({
+        const chatMsgs: StoredChatMsg[] = rows.map((row: Array<any>): StoredChatMsg => ({
 
-            userId: Number(row[0]),
-            username: String(row[1]),
-            message: String(row[2]),
-            roomId: String(row[3]),
-            timestamp: Number(row[4])
+            id: Number(row[0]),
+            userId: row[1],
+            username: row[2],
+            message: row[3],
+            roomId: row[4],
+            timestamp: row[5]
 
         }));
 
@@ -1324,7 +1547,7 @@ class SQLServer {
 
     }
 
-    public static async SaveMessage(msg: ChatMsg): Promise<ChatMsg | null> {
+    public static async SaveMessage(msg: Omit<StoredChatMsg, 'id'>): Promise<number | null> {
 
         const sanitizedRoom = this.SanitizeString(msg.roomId);
         const sanitizedUser = this.SanitizeString(msg.username);
@@ -1332,20 +1555,21 @@ class SQLServer {
 
         if (IncomingValidator.ValidateMessageSize(sanitizedMess) === false) { console.error("SAVE MESSAGE: Message was too big"); return null; }
 
-        const sanitizedMsg: ChatMsg = {
+        const result = await this.Query('INSERT INTO messages (roomId, userId, username, message, timestamp) VALUES (?, ?, ?, ?, ?)', [sanitizedRoom, msg.userId, sanitizedUser, sanitizedMess, msg.timestamp]);
+        if (!result || result.last_insert_rowid === undefined) return null;
 
-            roomId: sanitizedRoom,
-            userId: msg.userId,
-            username: sanitizedUser,
-            message: sanitizedMess,
-            timestamp: msg.timestamp
+        return Number(result.last_insert_rowid);
 
-        };
+    }
 
-        const result = await this.Query('INSERT INTO messages (roomId, userId, username, message, timestamp) VALUES (?, ?, ?, ?, ?)', [sanitizedMsg.roomId, sanitizedMsg.userId, sanitizedMsg.username, sanitizedMsg.message, sanitizedMsg.timestamp]);
-        if (!result) return null;
+    public static async DeleteMessage(roomId: string, userId: number, id: number): Promise<boolean> {
 
-        return sanitizedMsg;
+        const sanitizedRoom = this.SanitizeString(roomId);
+
+        const result = await this.Query('DELETE FROM messages WHERE id = ? AND roomId = ? AND userId = ?', [id, sanitizedRoom, userId]);
+        if (!result) return false;
+
+        return true;
 
     }
 
@@ -1353,7 +1577,7 @@ class SQLServer {
 
         const sanitizedRoom = this.SanitizeString(roomId);
 
-        const result = await this.Query('DELETE FROM messages WHERE roomId = ?', [sanitizedRoom]);
+        const result = await (this.Query('DELETE FROM messages WHERE roomId = ?', [sanitizedRoom]));
         if (!result) return false;
 
         return true;
@@ -1370,7 +1594,7 @@ class SQLServer {
 
 abstract class Room {
 
-    protected clients = new Map<string, WebSocket>();
+    protected clients = new Map<string, RoomMember>();
     protected roomId: string;
     protected emptyTimer: NodeJS.Timeout | null = null;
     protected static EMPTY_GRACE_MS = 30_000;
@@ -1387,14 +1611,14 @@ abstract class Room {
 
     }
 
-    protected AddClient(sessionId: string, ws: WebSocket): boolean {
+    protected AddClient(sessionId: string, member: RoomMember): boolean {
 
         if (this.IsClient(sessionId)) {
             console.error("ROOM ERR: Client already exists");
             return false;
         }
 
-        this.clients.set(sessionId, ws);
+        this.clients.set(sessionId, member);
 
         this.ClearEmptyTimer();
 
@@ -1414,6 +1638,37 @@ abstract class Room {
         }
 
         return true;
+
+    }
+
+    protected GetAllSockets(): WebSocket[] {
+
+        return Array.from(this.clients.values()).map((member) => member.ws);
+
+    }
+
+    protected GetOtherSockets(excludeSessionId: string): WebSocket[] {
+
+        const sockets: WebSocket[] = [];
+        for (const [sid, member] of this.clients.entries()) {
+
+            if (sid !== excludeSessionId) {
+
+                sockets.push(member.ws);
+
+            }
+
+        }
+        return sockets;
+
+    }
+
+    public GetActiveUsers(): RoomUser[] {
+
+        return Array.from(this.clients.values()).map((member) => ({
+            username: member.username,
+            userId: member.userId
+        }));
 
     }
 
@@ -1489,7 +1744,7 @@ class SignalingRoom extends Room {
 
     }
 
-    public async MessageRTC(sessionId: string, sessionInfo: Session, verifiedRTCType: string, verifiedRTCObj: Record<string, unknown>): Promise<boolean> {
+    public async MessageRTC(sessionId: string, sessionInfo: Session, verifiedRTCType: string, verifiedRTCObj: any): Promise<boolean> {
 
         if (!this.IsHost(sessionId) && !this.IsRegisteredClient(sessionId)) {
 
@@ -1498,7 +1753,15 @@ class SignalingRoom extends Room {
 
         }
 
-        await Messages.RTCMsg(this.roomId, Array.from(this.clients.values()), verifiedRTCType, verifiedRTCObj, sessionInfo.username, sessionInfo.userId, false);
+        await Messages.RTCMsg(
+            this.roomId,
+            this.GetOtherSockets(sessionId),
+            verifiedRTCType,
+            verifiedRTCObj,
+            sessionInfo.username,
+            sessionInfo.userId,
+            false
+        );
 
         return true;
 
@@ -1511,11 +1774,28 @@ class SignalingRoom extends Room {
         if (wantsHost && this.hostSessions.size >= Config.MAX_HOSTS) { console.error("RTC ERR: host slots full"); return false; }
         if (!wantsHost && this.clientSessions.size >= Config.MAX_CLIENTS) { console.error("RTC ERR: client slots full"); return false; }
 
-        const joinClient = super.AddClient(sessionId, ws); if (joinClient === false) return false;
+        const joinClient = super.AddClient(sessionId, { username: sessionInfo.username, userId: sessionInfo.userId, ws });
+        if (joinClient === false) return false;
 
         if (wantsHost) { this.hostSessions.add(sessionId); } else { this.clientSessions.add(sessionId); }
 
-        await Messages.JoinLeaveMsg('rtc', 'join', this.roomId, Array.from(this.clients.values()), sessionInfo.username, sessionInfo.userId, true, false);
+        await Messages.JoinLeaveMsg(
+            'rtc',
+            'joinUser',
+            this.roomId,
+            this.GetAllSockets(),
+            sessionInfo.username,
+            sessionInfo.userId,
+            false
+        );
+
+        await Messages.RoomUsersMsg(
+            'rtc',
+            this.roomId,
+            this.GetAllSockets(),
+            this.GetActiveUsers(),
+            false
+        );
 
         return true;
 
@@ -1528,11 +1808,28 @@ class SignalingRoom extends Room {
 
         if (!isHost && !isClient) { console.error("RTC ERR: session not in this room"); return false; }
 
-        const leaveClient = super.RemoveClient(sessionId); if (leaveClient === false) return false;
+        const leaveClient = super.RemoveClient(sessionId);
+        if (leaveClient === false) return false;
 
         if (isHost) { this.hostSessions.delete(sessionId); } else { this.clientSessions.delete(sessionId); }
 
-        await Messages.JoinLeaveMsg('rtc', 'leave', this.roomId, Array.from(this.clients.values()), sessionInfo.username, sessionInfo.userId, false, false);
+        await Messages.JoinLeaveMsg(
+            'rtc',
+            'leaveUser',
+            this.roomId,
+            this.GetAllSockets(),
+            sessionInfo.username,
+            sessionInfo.userId,
+            false
+        );
+
+        await Messages.RoomUsersMsg(
+            'rtc',
+            this.roomId,
+            this.GetAllSockets(),
+            this.GetActiveUsers(),
+            false
+        );
 
         return true;
 
@@ -1552,9 +1849,9 @@ class ChatRoom extends Room {
     private static chatRooms = new Map<string, ChatRoom>();
     protected static EMPTY_GRACE_MS = 30_000;
 
-    private chatList: ChatMsg[];
+    private chatList: StoredChatMsg[];
 
-    protected constructor(roomId: string, chatMsgs: ChatMsg[]) {
+    protected constructor(roomId: string, chatMsgs: StoredChatMsg[]) {
 
         super(roomId);
         this.chatList = chatMsgs;
@@ -1581,10 +1878,36 @@ class ChatRoom extends Room {
 
     public async JoinChat(sessionId: string, sessionInfo: Session, ws: WebSocket): Promise<boolean> {
 
-        const joinClient = super.AddClient(sessionId, ws); if (joinClient === false) return false;
+        const joinClient = super.AddClient(sessionId, { username: sessionInfo.username, userId: sessionInfo.userId, ws });
+        if (joinClient === false) return false;
 
-        await Messages.JoinLeaveMsg('chat', 'join', this.roomId, Array.from(this.clients.values()), sessionInfo.username, sessionInfo.userId, true, false);
-        await Messages.GiveMessagesMsg(this.chatList, ws, false);
+        await Messages.JoinLeaveMsg(
+            'chat',
+            'joinUser',
+            this.roomId,
+            this.GetAllSockets(),
+            sessionInfo.username,
+            sessionInfo.userId,
+            false
+        );
+
+        await Messages.RoomUsersMsg(
+            'chat',
+            this.roomId,
+            this.GetAllSockets(),
+            this.GetActiveUsers(),
+            false
+        );
+
+        const historyItems: ChatHistoryItem[] = this.chatList.map((m) => ({
+            id: m.id,
+            message: m.message,
+            username: m.username,
+            userId: m.userId,
+            timestamp: m.timestamp
+        }));
+
+        await Messages.GiveMessagesMsg(this.roomId, historyItems, ws, false);
 
         return true;
 
@@ -1592,8 +1915,26 @@ class ChatRoom extends Room {
 
     public async LeaveChat(sessionId: string, sessionInfo: Session): Promise<boolean> {
 
-        const leaveClient = super.RemoveClient(sessionId); if (leaveClient === false) return false;
-        await Messages.JoinLeaveMsg('chat', 'leave', this.roomId, Array.from(this.clients.values()), sessionInfo.username, sessionInfo.userId, false, false);
+        const leaveClient = super.RemoveClient(sessionId);
+        if (leaveClient === false) return false;
+
+        await Messages.JoinLeaveMsg(
+            'chat',
+            'leaveUser',
+            this.roomId,
+            this.GetAllSockets(),
+            sessionInfo.username,
+            sessionInfo.userId,
+            false
+        );
+
+        await Messages.RoomUsersMsg(
+            'chat',
+            this.roomId,
+            this.GetAllSockets(),
+            this.GetActiveUsers(),
+            false
+        );
 
         return true;
 
@@ -1609,18 +1950,71 @@ class ChatRoom extends Room {
         }
 
         const timestamp = Math.floor(Date.now() / 1000);
-        const savedMsg = await SQLServer.SaveMessage({
+        const insertedId = await SQLServer.SaveMessage({
             roomId: this.roomId,
-            message: message,
+            message,
             username: sessionInfo.username,
             userId: sessionInfo.userId,
-            timestamp: timestamp
+            timestamp
         });
-        if (!savedMsg) return false;
 
-        this.chatList.push(savedMsg);
+        if (insertedId === null) return false;
 
-        await Messages.MessageMsg(this.roomId, Array.from(this.clients.values()), savedMsg.message, savedMsg.username, savedMsg.userId, savedMsg.timestamp, false);
+        const storedMsg: StoredChatMsg = {
+            id: insertedId,
+            roomId: this.roomId,
+            message,
+            username: sessionInfo.username,
+            userId: sessionInfo.userId,
+            timestamp
+        };
+
+        this.chatList.push(storedMsg);
+
+        await Messages.MessageMsg(
+            this.roomId,
+            this.GetAllSockets(),
+            insertedId,
+            message,
+            sessionInfo.username,
+            sessionInfo.userId,
+            timestamp,
+            false
+        );
+
+        return true;
+
+    }
+
+    public async DeleteMessageChat(sessionId: string, sessionInfo: Session, id: number): Promise<boolean> {
+
+        if (this.IsClient(sessionId) === false) {
+
+            console.error("CHAT ERR: not a member of this room");
+            return false;
+
+        }
+
+        const idx = this.chatList.findIndex((m) => m.id === id && m.userId === sessionInfo.userId);
+        if (idx === -1) {
+
+            console.error("CHAT ERR: message not found or not owned by user");
+            return false;
+
+        }
+
+        const deleted = await SQLServer.DeleteMessage(this.roomId, sessionInfo.userId, id);
+        if (!deleted) return false;
+
+        this.chatList.splice(idx, 1);
+
+        await Messages.DeleteMessageMsg(
+            this.roomId,
+            this.GetAllSockets(),
+            id,
+            sessionInfo.userId,
+            false
+        );
 
         return true;
 
